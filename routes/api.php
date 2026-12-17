@@ -16,9 +16,12 @@ use App\Http\Controllers\Api\V1\FinanceTransactionController;
 use App\Http\Controllers\Api\V1\GradeController;
 use App\Http\Controllers\Api\V1\GradeMajorController;
 use App\Http\Controllers\Api\V1\InstitutionController;
+use App\Http\Controllers\Api\V1\LandingSettingController;
 use App\Http\Controllers\Api\V1\NotificationController;
 use App\Http\Controllers\Api\V1\PositionController;
 use App\Http\Controllers\Api\V1\PpdbController;
+use App\Http\Controllers\Api\V1\PublicPortalController;
+use App\Http\Controllers\Api\V1\PublicPostController;
 use App\Http\Controllers\Api\V1\RbacController;
 use App\Http\Controllers\Api\V1\RoomController;
 use App\Http\Controllers\Api\V1\ScheduleController;
@@ -38,6 +41,14 @@ Route::prefix('v1')->group(function () {
     Route::get('/ppdb/public/waves/{slug}', [PpdbController::class, 'publicWave']);
     // Profil instansi untuk tampilan publik (login & PPDB): field tampilan saja, PUT tetap wajib auth.
     Route::get('/institution', [InstitutionController::class, 'show']);
+
+    // Portal publik (landing page, berita/pengumuman, cek status PPDB)
+    Route::get('/public/home', [PublicPortalController::class, 'home']);
+    Route::get('/public/posts', [PublicPortalController::class, 'posts']);
+    Route::get('/public/posts/{slug}', [PublicPortalController::class, 'showPost']);
+    Route::post('/public/posts/{slug}/like', [PublicPortalController::class, 'likePost']);
+    Route::post('/public/posts/{slug}/comments', [PublicPortalController::class, 'storeComment']);
+    Route::post('/public/ppdb/check-status', [PublicPortalController::class, 'checkPpdbStatus']);
 
     Route::middleware('auth:api')->group(function () {
         Route::get('/dashboard/summary', [DashboardController::class, 'summary']);
@@ -74,6 +85,16 @@ Route::prefix('v1')->group(function () {
         Route::put('/institution', [InstitutionController::class, 'update'])->middleware('permission:master.profile.update');
         Route::post('/institution/logo', [InstitutionController::class, 'uploadLogo'])->middleware('permission:master.profile.update');
         Route::delete('/institution/logo', [InstitutionController::class, 'deleteLogo'])->middleware('permission:master.profile.delete');
+
+        // Pengaturan Landing Page & Artikel Publik
+        Route::get('/landing-settings', [LandingSettingController::class, 'show'])->middleware('permission:master.profile.read');
+        Route::put('/landing-settings', [LandingSettingController::class, 'update'])->middleware('permission:master.profile.update');
+        Route::get('/public-posts', [PublicPostController::class, 'index'])->middleware('permission:master.profile.read');
+        Route::post('/public-posts', [PublicPostController::class, 'store'])->middleware('permission:master.profile.update');
+        Route::get('/public-posts/{id}', [PublicPostController::class, 'show'])->middleware('permission:master.profile.read');
+        Route::put('/public-posts/{id}', [PublicPostController::class, 'update'])->middleware('permission:master.profile.update');
+        Route::patch('/public-posts/{id}', [PublicPostController::class, 'update'])->middleware('permission:master.profile.update');
+        Route::delete('/public-posts/{id}', [PublicPostController::class, 'destroy'])->middleware('permission:master.profile.update');
 
         // Units & Configs
         Route::get('/units', [UnitController::class, 'index']);
