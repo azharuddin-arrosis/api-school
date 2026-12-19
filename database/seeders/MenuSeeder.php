@@ -249,7 +249,7 @@ class MenuSeeder extends Seeder
                 'icon' => 'i-lucide-calendar-range',
                 'permission_prefix' => 'ppdb.waves',
                 'sort_order' => 120,
-                'web_routes' => ['/ppdb/waves', '/ppdb/waves/create', '/ppdb/waves/{id}'],
+                'web_routes' => ['/ppdb/waves', '/ppdb/waves/create', '/ppdb/waves/{id}', '/ppdb/waves/detail/{id}'],
                 'api_endpoints' => [
                     ['method' => 'GET', 'path' => '/api/v1/ppdb/waves', 'action' => 'read'],
                     ['method' => 'GET', 'path' => '/api/v1/ppdb/waves/{id}', 'action' => 'read'],

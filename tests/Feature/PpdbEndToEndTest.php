@@ -513,6 +513,166 @@ class PpdbEndToEndTest extends TestCase
             ->assertJsonPath('error.code', 'APPLICANT_LOCKED');
     }
 
+    public function test_custom_requirement_template_update_persists_sections_after_reload(): void
+    {
+        $admin = $this->createAdmin();
+        $templateId = $this->actingAs($admin, 'api')->postJson('/api/v1/ppdb/requirement-templates', [
+            'name' => 'Template lama',
+            'required_documents' => ['Kartu Keluarga'],
+            'supporting_documents' => ['Ijazah'],
+        ])->assertStatus(201)->json('data.id');
+
+        $sectionId = (string) Str::uuid();
+        $fieldId = (string) Str::uuid();
+        $this->actingAs($admin, 'api')->patchJson('/api/v1/ppdb/requirement-templates/'.$templateId, [
+            'name' => 'Template custom',
+            'required_documents' => [],
+            'supporting_documents' => [],
+            'form_sections' => [[
+                'id' => $sectionId,
+                'title' => 'Identitas',
+                'description' => '',
+                'fields' => [[
+                    'id' => $fieldId,
+                    'label' => 'Nama Wali',
+                    'type' => 'text',
+                    'required' => true,
+                    'placeholder' => '',
+                    'notes' => '',
+                    'options' => [],
+                ]],
+            ]],
+        ])->assertStatus(200)->assertJsonPath('data.form_sections.0.fields.0.id', $fieldId);
+
+        $this->actingAs($admin, 'api')->getJson('/api/v1/ppdb/requirement-templates/'.$templateId)
+            ->assertStatus(200)
+            ->assertJsonPath('data.form_sections.0.id', $sectionId)
+            ->assertJsonPath('data.form_sections.0.fields.0.label', 'Nama Wali')
+            ->assertJsonPath('data.required_documents', [])
+            ->assertJsonPath('data.supporting_documents', []);
+    }
+
+    public function test_wave_combines_template_and_custom_sections_and_can_be_unpublished(): void
+    {
+        Mail::fake();
+        $admin = $this->createAdmin();
+        $unit = Unit::create(['code' => 'BOTH', 'name' => 'Unit kedua form', 'level_type' => 'SMA', 'is_active' => true]);
+        $year = AcademicYear::create(['unit_id' => $unit->id, 'name' => '2026/2027', 'semester' => 'GANJIL', 'is_active' => true]);
+        $templateField = (string) Str::uuid();
+        $customField = (string) Str::uuid();
+        $templateSection = [
+            'id' => (string) Str::uuid(), 'title' => 'Dokumen dari template',
+            'fields' => [['id' => $templateField, 'label' => 'NISN', 'type' => 'text', 'required' => true, 'options' => []]],
+        ];
+        $customSection = [
+            'id' => (string) Str::uuid(), 'title' => 'Tambahan khusus',
+            'fields' => [['id' => $customField, 'label' => 'Nama wali', 'type' => 'text', 'required' => true, 'options' => []]],
+        ];
+        $templateId = $this->actingAs($admin, 'api')->postJson('/api/v1/ppdb/requirement-templates', [
+            'name' => 'Template gabungan',
+            'form_sections' => [$templateSection],
+        ])->assertStatus(201)->json('data.id');
+        $waveId = $this->actingAs($admin, 'api')->postJson('/api/v1/ppdb/waves', [
+            'unit_id' => $unit->id,
+            'academic_year_id' => $year->id,
+            'name' => 'Gelombang gabungan',
+            'slug' => 'gabungan-form',
+            'quota' => 10,
+            'requirement_template_id' => $templateId,
+            'form_sections' => [
+                [...$templateSection, 'source' => 'template'],
+                [...$customSection, 'source' => 'custom'],
+            ],
+        ])->assertStatus(201)->json('data.id');
+
+        $this->getJson('/api/v1/ppdb/public/waves/gabungan-form')
+            ->assertStatus(200)
+            ->assertJsonPath('data.form_sections.0.source', 'template')
+            ->assertJsonPath('data.form_sections.1.source', 'custom')
+            ->assertJsonPath('data.form_sections.1.fields.0.id', $customField);
+        // Recover template fields on older waves whose saved snapshot contains only custom fields.
+        $this->actingAs($admin, 'api')->patchJson('/api/v1/ppdb/waves/'.$waveId, [
+            'form_sections' => [[...$customSection, 'source' => 'custom']],
+        ])->assertStatus(200);
+        $this->getJson('/api/v1/ppdb/public/waves/gabungan-form')
+            ->assertStatus(200)
+            ->assertJsonPath('data.form_sections.0.fields.0.id', $templateField)
+            ->assertJsonPath('data.form_sections.1.fields.0.id', $customField);
+
+        $registration = [
+            'wave_id' => $waveId,
+            'full_name' => 'Calon siswa gabungan',
+            'email' => 'gabungan@example.com',
+            'phone' => '081234567899',
+        ];
+        $this->postJson('/api/v1/ppdb/public/register', $registration + [
+            'form_answers' => [$templateField => '1234567890'],
+        ])->assertStatus(400);
+        $this->postJson('/api/v1/ppdb/public/register', $registration + [
+            'form_answers' => [$templateField => '1234567890', $customField => 'Wali'],
+        ])->assertStatus(201)->assertJsonPath('data.form_answers.'.$customField, 'Wali');
+
+        $this->actingAs($admin, 'api')->patchJson('/api/v1/ppdb/waves/'.$waveId, ['is_active' => false])
+            ->assertStatus(400);
+        $this->actingAs($admin, 'api')->patchJson('/api/v1/ppdb/waves/'.$waveId, [
+            'is_active' => false,
+            'unpublish_reason' => 'Penutupan dipercepat',
+        ])->assertStatus(200)->assertJsonPath('data.is_active', false)
+            ->assertJsonPath('data.unpublish_reason', 'Penutupan dipercepat');
+        $this->getJson('/api/v1/ppdb/public/waves/gabungan-form')->assertStatus(404);
+        $this->actingAs($admin, 'api')->getJson('/api/v1/ppdb/applicants?wave_id='.$waveId)
+            ->assertStatus(200)->assertJsonPath('pagination.total_items', 1);
+    }
+
+    public function test_dynamic_form_template_snapshot_and_registration(): void
+    {
+        Mail::fake();
+        $admin = $this->createAdmin();
+        $unit = Unit::create(['code' => 'DYNAMIC', 'name' => 'Dynamic Form', 'level_type' => 'SMA', 'is_active' => true]);
+        $year = AcademicYear::create(['unit_id' => $unit->id, 'name' => '2026/2027', 'semester' => 'GANJIL', 'is_active' => true]);
+        $fieldId = (string) Str::uuid();
+        $sections = [[
+            'id' => (string) Str::uuid(),
+            'title' => 'Data tambahan',
+            'fields' => [[
+                'id' => $fieldId,
+                'label' => 'Jalur',
+                'type' => 'select',
+                'required' => true,
+                'options' => ['Reguler', 'Prestasi'],
+            ]],
+        ]];
+        $templateId = $this->actingAs($admin, 'api')->postJson('/api/v1/ppdb/requirement-templates', [
+            'unit_id' => $unit->id,
+            'name' => 'Form dinamis',
+            'form_sections' => $sections,
+        ])->assertStatus(201)->json('data.id');
+        $waveId = $this->actingAs($admin, 'api')->postJson('/api/v1/ppdb/waves', [
+            'unit_id' => $unit->id,
+            'academic_year_id' => $year->id,
+            'requirement_template_id' => $templateId,
+            'name' => 'Gelombang dinamis',
+            'quota' => 10,
+        ])->assertStatus(201)->assertJsonPath('data.form_sections.0.fields.0.id', $fieldId)->json('data.id');
+
+        $this->actingAs($admin, 'api')->patchJson('/api/v1/ppdb/requirement-templates/'.$templateId, [
+            'form_sections' => [],
+        ])->assertStatus(200);
+
+        $registration = [
+            'wave_id' => $waveId,
+            'full_name' => 'Calon siswa',
+            'email' => 'dynamic@example.com',
+            'phone' => '081234567890',
+        ];
+        $this->postJson('/api/v1/ppdb/public/register', $registration + [
+            'form_answers' => [$fieldId => 'Tidak valid'],
+        ])->assertStatus(400);
+        $this->postJson('/api/v1/ppdb/public/register', $registration + [
+            'form_answers' => [$fieldId => 'Prestasi'],
+        ])->assertStatus(201)->assertJsonPath('data.form_answers.'.$fieldId, 'Prestasi');
+    }
+
     public function test_requirement_templates_and_hybrid_exam_card_status(): void
     {
         Mail::fake();

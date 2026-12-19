@@ -17,6 +17,7 @@ class PpdbRequirementTemplate extends Model
     protected function casts(): array
     {
         return [
+            'form_sections' => 'array',
             'required_documents' => 'array',
             'supporting_documents' => 'array',
             'is_active' => 'boolean',

@@ -18,6 +18,7 @@ class PpdbApplicant extends Model
     protected function casts(): array
     {
         return [
+            'form_answers' => 'array',
             'test_score' => 'decimal:2',
         ];
     }

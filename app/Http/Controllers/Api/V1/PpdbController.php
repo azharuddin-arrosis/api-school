@@ -17,6 +17,7 @@ use App\Models\UserRoleAssignment;
 use App\Traits\ApiResponse;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
@@ -56,7 +57,10 @@ class PpdbController extends Controller
             ->withCount('applicants')
             ->findOrFail($id);
 
-        return $this->successResponse($wave, 'Detail gelombang PPDB');
+        $payload = $wave->toArray();
+        $payload['form_sections'] = $wave->effectiveFormSections();
+
+        return $this->successResponse($payload, 'Detail gelombang PPDB');
     }
 
     public function storeWave(Request $request): JsonResponse
@@ -82,6 +86,7 @@ class PpdbController extends Controller
             'custom_requirements.*.title' => ['required_with:custom_requirements', 'string', 'max:120'],
             'custom_requirements.*.items' => ['nullable', 'array'],
             'required_documents' => ['nullable', 'array'],
+            ...$this->formSchemaRules(),
             'required_documents.*' => [
                 function (string $attribute, mixed $value, \Closure $fail): void {
                     if (is_string($value)) {
@@ -109,6 +114,9 @@ class PpdbController extends Controller
         if (! empty($data['requirement_template_id'])) {
             $tpl = PpdbRequirementTemplate::find($data['requirement_template_id']);
             if ($tpl) {
+                if (! array_key_exists('form_sections', $data)) {
+                    $data['form_sections'] = $tpl->form_sections;
+                }
                 if (! array_key_exists('required_documents', $data)) {
                     $data['required_documents'] = $tpl->required_documents;
                 }
@@ -183,6 +191,7 @@ class PpdbController extends Controller
             'custom_requirements.*.title' => ['required_with:custom_requirements', 'string', 'max:120'],
             'custom_requirements.*.items' => ['nullable', 'array'],
             'required_documents' => ['nullable', 'array'],
+            ...$this->formSchemaRules(),
             'required_documents.*' => [
                 function (string $attribute, mixed $value, \Closure $fail): void {
                     if (is_string($value)) {
@@ -205,6 +214,10 @@ class PpdbController extends Controller
             ],
             'default_role' => ['sometimes', 'string', 'max:40'],
             'is_active' => ['sometimes', 'boolean'],
+            'unpublish_reason' => [
+                Rule::requiredIf($wave->is_active && $request->has('is_active') && ! $request->boolean('is_active')),
+                'nullable', 'string', 'max:1000',
+            ],
         ]);
 
         if (isset($data['required_documents'])) {
@@ -220,6 +233,19 @@ class PpdbController extends Controller
         if (empty($data['slug']) && empty($wave->slug)) {
             $baseName = $data['name'] ?? $wave->name;
             $data['slug'] = Str::slug($baseName).'-'.strtolower(Str::random(4));
+        }
+
+        if (! array_key_exists('form_sections', $data) && ! empty($data['requirement_template_id']) && $data['requirement_template_id'] !== $wave->requirement_template_id) {
+            $data['form_sections'] = PpdbRequirementTemplate::find($data['requirement_template_id'])?->form_sections;
+        }
+
+        if (array_key_exists('is_active', $data) && $wave->is_active && ! $request->boolean('is_active')) {
+            $data['unpublished_at'] = now();
+        } elseif (array_key_exists('is_active', $data) && ! $wave->is_active && $request->boolean('is_active')) {
+            $data['unpublish_reason'] = null;
+            $data['unpublished_at'] = null;
+        } else {
+            unset($data['unpublish_reason']);
         }
 
         $wave->update($data);
@@ -244,6 +270,7 @@ class PpdbController extends Controller
             ->firstOrFail();
 
         $payload = $wave->toArray();
+        $payload['form_sections'] = $wave->effectiveFormSections();
         $payload['remaining_quota'] = max(0, $wave->quota - $wave->applicants_count);
         $payload['is_full'] = $wave->applicants_count >= $wave->quota;
 
@@ -326,11 +353,13 @@ class PpdbController extends Controller
             );
         }
 
+        $formAnswers = $this->validateFormAnswers($request, $wave);
+
         $regNo = 'PPDB-'.date('Y').'-'.strtoupper(Str::random(6));
         $savedDocs = [];
         $temporaryPassword = null;
 
-        $applicant = DB::transaction(function () use ($request, $data, $wave, $regNo, &$savedDocs, &$temporaryPassword) {
+        $applicant = DB::transaction(function () use ($request, $data, $wave, $regNo, &$savedDocs, &$temporaryPassword, $formAnswers) {
             $userId = null;
 
             if (! empty($data['email'])) {
@@ -374,6 +403,10 @@ class PpdbController extends Controller
             }
 
             if (! empty($data['documents'])) {
+                $requiredNames = collect($this->normalizeRequiredDocuments($wave->required_documents ?? []))
+                    ->merge(collect($wave->custom_requirements ?? [])->flatMap(fn ($group) => $group['items'] ?? []))
+                    ->map(fn ($item) => is_string($item) ? $item : ($item['name'] ?? ''));
+                $supportingNames = collect($this->normalizeSupportingDocuments($wave->supporting_documents ?? []))->pluck('name');
                 foreach ($data['documents'] as $idx => $doc) {
                     $filePath = $doc['file_path'] ?? null;
                     $uploadedFile = $request->file("document_files.{$idx}");
@@ -385,6 +418,7 @@ class PpdbController extends Controller
                     PpdbDocument::create([
                         'applicant_id' => $applicant->id,
                         'doc_name' => $doc['doc_name'],
+                        'category' => $supportingNames->contains($doc['doc_name']) && ! $requiredNames->contains($doc['doc_name']) ? 'SUPPORTING' : 'REQUIRED',
                         'file_path' => $filePath,
                         'verification_status' => 'PENDING',
                     ]);
@@ -395,6 +429,8 @@ class PpdbController extends Controller
                     ];
                 }
             }
+
+            $applicant->update(['form_answers' => $this->storeFormAnswers($formAnswers, $applicant)]);
 
             return $applicant;
         });
@@ -458,6 +494,9 @@ class PpdbController extends Controller
         }
 
         $payload = $applicant->toArray();
+        if ($applicant->wave) {
+            $payload['wave']['form_sections'] = $applicant->wave->effectiveFormSections();
+        }
         [$examCardStatus, $examCardReason] = $this->resolveExamCardState($applicant);
         $payload['exam_card_status'] = $examCardStatus;
         $payload['exam_card_reason'] = $examCardReason;
@@ -559,10 +598,15 @@ class PpdbController extends Controller
             'name' => ['required', 'string', 'max:150'],
             'description' => ['nullable', 'string', 'max:1000'],
             'required_documents' => ['nullable', 'array'],
+            ...$this->formSchemaRules(),
             'supporting_documents' => ['nullable', 'array'],
             'supporting_documents.*' => $this->supportingDocumentItemRule(),
             'is_active' => ['sometimes', 'boolean'],
         ]);
+
+        if ($request->has('form_sections')) {
+            $data['form_sections'] = array_values($data['form_sections'] ?? []);
+        }
 
         if (isset($data['required_documents'])) {
             $data['required_documents'] = $this->normalizeRequiredDocuments($data['required_documents']);
@@ -576,7 +620,7 @@ class PpdbController extends Controller
 
         $tpl = PpdbRequirementTemplate::create($data);
 
-        return $this->successResponse($tpl->load('unit'), 'Template persyaratan PPDB berhasil dibuat', 201);
+        return $this->successResponse($tpl->fresh()->load('unit'), 'Template persyaratan PPDB berhasil dibuat', 201);
     }
 
     public function updateRequirementTemplate(Request $request, string $id): JsonResponse
@@ -587,10 +631,15 @@ class PpdbController extends Controller
             'name' => ['sometimes', 'string', 'max:150'],
             'description' => ['nullable', 'string', 'max:1000'],
             'required_documents' => ['nullable', 'array'],
+            ...$this->formSchemaRules(),
             'supporting_documents' => ['nullable', 'array'],
             'supporting_documents.*' => $this->supportingDocumentItemRule(),
             'is_active' => ['sometimes', 'boolean'],
         ]);
+
+        if ($request->has('form_sections')) {
+            $data['form_sections'] = array_values($data['form_sections'] ?? []);
+        }
 
         if (isset($data['required_documents'])) {
             $data['required_documents'] = $this->normalizeRequiredDocuments($data['required_documents']);
@@ -662,7 +711,15 @@ class PpdbController extends Controller
             'deleted_document_ids.*' => ['uuid'],
         ]);
 
-        DB::transaction(function () use ($request, $applicant, $user, $data) {
+        $formAnswers = $request->boolean('update_form_answers')
+            ? $this->validateFormAnswers($request, $applicant->wave, $applicant->form_answers ?? [])
+            : null;
+
+        DB::transaction(function () use ($request, $applicant, $user, $data, $formAnswers) {
+            if ($formAnswers !== null) {
+                $applicant->update(['form_answers' => $this->storeFormAnswers($formAnswers, $applicant)]);
+            }
+
             $applicant->update([
                 'full_name' => trim($data['full_name']),
                 'phone' => trim($data['phone']),
@@ -763,6 +820,9 @@ class PpdbController extends Controller
 
         $fresh = $applicant->fresh()->load(['wave.unit', 'wave.academicYear', 'documents', 'convertedStudent']);
         $payload = $fresh->toArray();
+        if ($fresh->wave) {
+            $payload['wave']['form_sections'] = $fresh->wave->effectiveFormSections();
+        }
         [$examCardStatus, $examCardReason] = $this->resolveExamCardState($fresh);
         $payload['exam_card_status'] = $examCardStatus;
         $payload['exam_card_reason'] = $examCardReason;
@@ -777,7 +837,12 @@ class PpdbController extends Controller
     {
         $applicant = PpdbApplicant::with(['wave.unit', 'documents', 'convertedStudent'])->findOrFail($id);
 
-        return $this->successResponse($applicant, 'Detail pendaftar PPDB');
+        $payload = $applicant->toArray();
+        if ($applicant->wave) {
+            $payload['wave']['form_sections'] = $applicant->wave->effectiveFormSections();
+        }
+
+        return $this->successResponse($payload, 'Detail pendaftar PPDB');
     }
 
     public function resendRegistrationEmail(string $id): JsonResponse
@@ -957,6 +1022,7 @@ class PpdbController extends Controller
                     : 'file';
 
                 $normalized[] = [
+                    ...(in_array($item['source'] ?? null, ['template', 'custom'], true) ? ['source' => $item['source']] : []),
                     'name' => trim((string) $item['name']),
                     'type' => $type,
                     'required' => filter_var($item['required'] ?? true, FILTER_VALIDATE_BOOLEAN),
@@ -997,6 +1063,86 @@ class PpdbController extends Controller
         }
 
         return $normalized;
+    }
+
+    private function formSchemaRules(): array
+    {
+        return [
+            'form_sections' => ['nullable', 'array', 'max:30'],
+            'form_sections.*.id' => ['required', 'uuid', 'distinct'],
+            'form_sections.*.title' => ['required', 'string', 'max:150'],
+            'form_sections.*.source' => ['nullable', 'in:template,custom'],
+            'form_sections.*.description' => ['nullable', 'string', 'max:1000'],
+            'form_sections.*.fields' => ['present', 'array', 'max:100'],
+            'form_sections.*.fields.*.id' => ['required', 'uuid', 'distinct'],
+            'form_sections.*.fields.*.label' => ['required', 'string', 'max:150'],
+            'form_sections.*.fields.*.type' => ['required', 'in:text,textarea,email,tel,url,number,currency,date,time,datetime-local,select,multiselect,radio,checkbox,switch,file,files,image,heading,description,divider'],
+            'form_sections.*.fields.*.required' => ['required', 'boolean'],
+            'form_sections.*.fields.*.placeholder' => ['nullable', 'string', 'max:255'],
+            'form_sections.*.fields.*.notes' => ['nullable', 'string', 'max:1000'],
+            'form_sections.*.fields.*.default_value' => ['nullable', 'string', 'max:5000'],
+            'form_sections.*.fields.*.visible_when.field_id' => ['nullable', 'uuid'],
+            'form_sections.*.fields.*.visible_when.value' => ['nullable', 'string', 'max:150'],
+            'form_sections.*.fields.*.options' => ['required_if:form_sections.*.fields.*.type,select,multiselect,radio', 'nullable', 'array', 'max:100'],
+            'form_sections.*.fields.*.options.*' => ['required', 'string', 'max:150'],
+        ];
+    }
+
+    private function validateFormAnswers(Request $request, PpdbWave $wave, array $existing = []): array
+    {
+        $rules = [];
+        $retained = [];
+        foreach ($wave->effectiveFormSections() as $section) {
+            foreach ($section['fields'] ?? [] as $field) {
+                $type = $field['type'];
+                if (in_array($type, ['heading', 'description', 'divider'], true)) {
+                    continue;
+                }
+                $condition = $field['visible_when'] ?? null;
+                if (! empty($condition['field_id']) && $request->input('form_answers.'.$condition['field_id']) !== ($condition['value'] ?? '')) {
+                    continue;
+                }
+                $key = 'form_answers.'.$field['id'];
+                if (in_array($type, ['file', 'files', 'image'], true) && ! $request->hasFile($key) && ! empty($existing[$field['id']])) {
+                    $retained[$field['id']] = $existing[$field['id']];
+
+                    continue;
+                }
+                $required = $field['required'] ? 'required' : 'nullable';
+                $choices = Rule::in($field['options'] ?? []);
+                $rules[$key] = match ($type) {
+                    'file', 'files', 'image' => [$required, 'array', $type === 'files' ? 'max:10' : 'max:1'],
+                    'multiselect' => [$required, 'array', 'max:100'],
+                    'select', 'radio' => [$required, $choices],
+                    'checkbox', 'switch' => $field['required'] ? ['accepted'] : ['nullable', 'boolean'],
+                    'number', 'currency' => [$required, 'numeric'],
+                    'email' => [$required, 'email', 'max:255'],
+                    'url' => [$required, 'url', 'max:1000'],
+                    'date' => [$required, 'date_format:Y-m-d'],
+                    'time' => [$required, 'date_format:H:i'],
+                    'datetime-local' => [$required, 'date_format:Y-m-d\TH:i'],
+                    default => [$required, 'string', 'max:5000'],
+                };
+                if (in_array($type, ['file', 'files', 'image'], true)) {
+                    $rules[$key.'.*'] = ['required', 'file', $type === 'image' ? 'mimes:jpg,jpeg,png,webp' : 'mimes:pdf,jpg,jpeg,png,webp', 'max:5120'];
+                } elseif ($type === 'multiselect') {
+                    $rules[$key.'.*'] = ['required', $choices];
+                }
+            }
+        }
+
+        return array_merge($retained, $request->validate($rules)['form_answers'] ?? []);
+    }
+
+    private function storeFormAnswers(array $answers, PpdbApplicant $applicant): array
+    {
+        foreach ($answers as $key => $value) {
+            if (is_array($value) && isset($value[0]) && $value[0] instanceof UploadedFile) {
+                $answers[$key] = array_map(fn ($file) => Storage::disk('public')->url($file->store("ppdb-documents/{$applicant->id}", 'public')), $value);
+            }
+        }
+
+        return $answers;
     }
 
     private function supportingDocumentItemRule(): \Closure
@@ -1060,6 +1206,7 @@ class PpdbController extends Controller
             $seen[$key] = true;
 
             $normalized[] = [
+                ...(is_array($item) && in_array($item['source'] ?? null, ['template', 'custom'], true) ? ['source' => $item['source']] : []),
                 'name' => $name,
                 'type' => $type,
                 'required' => $required,

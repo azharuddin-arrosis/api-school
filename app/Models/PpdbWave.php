@@ -18,7 +18,9 @@ class PpdbWave extends Model
     protected function casts(): array
     {
         return [
+            'form_sections' => 'array',
             'is_active' => 'boolean',
+            'unpublished_at' => 'datetime',
             'start_date' => 'date',
             'end_date' => 'date',
             'required_documents' => 'array',
@@ -29,6 +31,27 @@ class PpdbWave extends Model
             'registration_fee' => 'decimal:2',
             'enrollment_fee' => 'decimal:2',
         ];
+    }
+
+    public function effectiveFormSections(): array
+    {
+        $sections = $this->form_sections ?? [];
+        if (! $this->requirement_template_id) {
+            return $sections;
+        }
+
+        // A saved template snapshot takes precedence over the master template.
+        if (collect($sections)->contains(fn ($section) => ($section['source'] ?? 'template') === 'template')) {
+            return $sections;
+        }
+
+        // Older waves may reference a template without saving its sections.
+        $templateSections = array_map(
+            fn (array $section) => [...$section, 'source' => 'template'],
+            $this->requirementTemplate?->form_sections ?? []
+        );
+
+        return [...$templateSections, ...$sections];
     }
 
     public function unit(): BelongsTo
